@@ -1,6 +1,6 @@
 {
   "name": "insightpro-mcp",
-  "main": "src/index.ts",
+  "main": "index.ts",
   "compatibility_date": "2026-06-11",
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
