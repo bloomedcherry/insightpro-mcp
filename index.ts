@@ -1,12 +1,98 @@
-import { McpServer } from "@modelcontextprotocol/server";
-import { createMcpHandler } from "agents/mcp/server";
-import { z } from "zod";
-
 interface Env {
   INSIGHTPRO_API_BASE?: string;
 }
 
 const DEFAULT_BASE = "https://insightpro-api.einsia.ai";
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
+  "Access-Control-Expose-Headers": "Mcp-Session-Id",
+  "Access-Control-Max-Age": "86400",
+};
+
+const TOOLS = [
+  {
+    name: "get_stats",
+    description: "Get InsightPro corpus statistics (domains, papers, insights, problems).",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "search_domains",
+    description: "Search InsightPro research domains by natural-language question or keywords to find domain_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Research question or keywords", default: "" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 10 },
+        semantic: { type: "boolean", default: true, description: "Try semantic search first, fallback to keyword search" },
+      },
+    },
+  },
+  {
+    name: "get_domain",
+    description: "Get metadata and entry counts for a specific domain_id.",
+    inputSchema: {
+      type: "object",
+      properties: { domain_id: { type: "string" } },
+      required: ["domain_id"],
+    },
+  },
+  {
+    name: "list_domain_entries",
+    description: "Fetch insights or problems in a domain with automatic cursor pagination.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        domain_id: { type: "string" },
+        kind: { type: "string", enum: ["insight", "problem"], default: "insight" },
+        max_items: { type: "integer", minimum: 1, maximum: 1000, default: 100 },
+        brief: { type: "boolean", default: true, description: "Return compact fields to save context tokens" },
+      },
+      required: ["domain_id"],
+    },
+  },
+  {
+    name: "search_knowledge",
+    description: "BM25 keyword search across all InsightPro domains for insights or problems.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "English search keywords or mechanism phrase" },
+        kind: { type: "string", enum: ["insight", "problem"], default: "insight" },
+        mode: { type: "string", enum: ["all", "any"], default: "all" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "get_entry",
+    description: "Get full details (mechanism, conditions, member records, paper IDs) for a single entry_id.",
+    inputSchema: {
+      type: "object",
+      properties: { entry_id: { type: "string" } },
+      required: ["entry_id"],
+    },
+  },
+  {
+    name: "get_papers",
+    description: "Fetch source paper metadata, abstracts, and structured paper cards by numeric InsightPro paper_ids.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        paper_ids: {
+          type: "array",
+          items: { type: "integer" },
+          minItems: 1,
+          maxItems: 50,
+        },
+      },
+      required: ["paper_ids"],
+    },
+  },
+];
 
 async function apiFetch(
   base: string,
@@ -33,74 +119,44 @@ async function apiFetch(
   return resp.json();
 }
 
-function asText(data: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
-}
+async function callTool(baseUrl: string, name: string, args: Record<string, any> = {}): Promise<any> {
+  switch (name) {
+    case "get_stats":
+      return apiFetch(baseUrl, "/api/v1/stats");
 
-function makeServer(baseUrl: string) {
-  const server = new McpServer({ name: "insightpro", version: "1.0.0" });
-
-  server.registerTool(
-    "get_stats",
-    { description: "Get InsightPro corpus statistics (domains, papers, insights, problems)." },
-    async () => asText(await apiFetch(baseUrl, "/api/v1/stats"))
-  );
-
-  server.registerTool(
-    "search_domains",
-    {
-      description: "Search InsightPro research domains by natural-language question or keywords to find domain_id.",
-      inputSchema: {
-        query: z.string().default("").describe("Research question or keywords"),
-        limit: z.number().int().min(1).max(100).default(10),
-        semantic: z.boolean().default(true).describe("Try semantic domain search first, fallback to keyword search"),
-      },
-    },
-    async ({ query, limit, semantic }) => {
-      const q = query.trim();
+    case "search_domains": {
+      const q = String(args.query ?? "").trim();
+      const limit = Math.max(1, Math.min(Number(args.limit ?? 10), 100));
+      const semantic = args.semantic !== false;
       if (semantic && q) {
         const res = await apiFetch(baseUrl, "/api/v1/domains/search", { params: { q, limit } });
-        if (res?.ok !== false) return asText(res);
+        if (res?.ok !== false) return res;
       }
       const params: Record<string, string | number> = { limit };
       if (q) params.q = q;
-      return asText(await apiFetch(baseUrl, "/api/v1/domains", { params }));
+      return apiFetch(baseUrl, "/api/v1/domains", { params });
     }
-  );
 
-  server.registerTool(
-    "get_domain",
-    {
-      description: "Get metadata and entry counts for a specific domain_id.",
-      inputSchema: { domain_id: z.string() },
-    },
-    async ({ domain_id }) => asText(await apiFetch(baseUrl, `/api/v1/domains/${encodeURIComponent(domain_id)}`))
-  );
+    case "get_domain":
+      return apiFetch(baseUrl, `/api/v1/domains/${encodeURIComponent(String(args.domain_id))}`);
 
-  server.registerTool(
-    "list_domain_entries",
-    {
-      description: "Fetch insights or problems in a domain with automatic cursor pagination.",
-      inputSchema: {
-        domain_id: z.string(),
-        kind: z.enum(["insight", "problem"]).default("insight"),
-        max_items: z.number().int().min(1).max(1000).default(100),
-        brief: z.boolean().default(true).describe("Return compact fields to save context tokens"),
-      },
-    },
-    async ({ domain_id, kind, max_items, brief }) => {
-      const path = `/api/v1/domains/${encodeURIComponent(domain_id)}/${kind === "insight" ? "insights" : "problems"}`;
+    case "list_domain_entries": {
+      const domainId = String(args.domain_id);
+      const kind = args.kind === "problem" ? "problem" : "insight";
+      const maxItems = Math.max(1, Math.min(Number(args.max_items ?? 100), 1000));
+      const brief = args.brief !== false;
+      const path = `/api/v1/domains/${encodeURIComponent(domainId)}/${kind === "insight" ? "insights" : "problems"}`;
+
       const items: any[] = [];
       const seenIds = new Set<string>();
       const seenCursors = new Set<string>();
       let after: string | undefined;
 
-      // 上限 15 页，确保不触发 Cloudflare Workers 免费版的单次子请求上限（50 次）
-      for (let pageIdx = 0; pageIdx < 15 && items.length < max_items; pageIdx++) {
+      for (let pageIdx = 0; pageIdx < 15 && items.length < maxItems; pageIdx++) {
         const params: Record<string, string | number> = { limit: 100 };
         if (after) params.after = after;
         const resp = await apiFetch(baseUrl, path, { params });
-        if (resp?.ok === false) return asText(resp);
+        if (resp?.ok === false) return resp;
 
         for (const row of resp.data ?? []) {
           const rid = String(row.id ?? "");
@@ -117,7 +173,7 @@ function makeServer(baseUrl: string) {
                 }
               : row
           );
-          if (items.length >= max_items) break;
+          if (items.length >= maxItems) break;
         }
 
         const nextAfter = resp.page?.next_after;
@@ -125,57 +181,148 @@ function makeServer(baseUrl: string) {
         seenCursors.add(nextAfter);
         after = nextAfter;
       }
-
-      return asText({ ok: true, domain_id, kind, count: items.length, data: items });
+      return { ok: true, domain_id: domainId, kind, count: items.length, data: items };
     }
-  );
 
-  server.registerTool(
-    "search_knowledge",
-    {
-      description: "BM25 keyword search across all InsightPro domains for insights or problems.",
-      inputSchema: {
-        query: z.string().describe("English search keywords or mechanism phrase"),
-        kind: z.enum(["insight", "problem"]).default("insight"),
-        mode: z.enum(["all", "any"]).default("all"),
-        limit: z.number().int().min(1).max(100).default(20),
+    case "search_knowledge": {
+      const q = String(args.query ?? "");
+      const kind = args.kind === "problem" ? "problem" : "insight";
+      const mode = args.mode === "any" ? "any" : "all";
+      const limit = Math.max(1, Math.min(Number(args.limit ?? 20), 100));
+      return apiFetch(baseUrl, "/api/v1/search", { params: { q, kind, mode, limit } });
+    }
+
+    case "get_entry":
+      return apiFetch(baseUrl, `/api/v1/entries/${encodeURIComponent(String(args.entry_id))}`);
+
+    case "get_papers": {
+      const ids = [...new Set((args.paper_ids ?? []).map((x: any) => Number(x)).filter(Number.isInteger))];
+      if (ids.length === 0) return { ok: true, data: [] };
+      if (ids.length === 1) return apiFetch(baseUrl, `/api/v1/papers/${ids[0]}`);
+      return apiFetch(baseUrl, "/api/v1/papers/batch", { method: "POST", body: { ids } });
+    }
+
+    default:
+      throw new Error(`Unknown tool: ${name}`);
+  }
+}
+
+async function handleJsonRpc(msg: any, baseUrl: string): Promise<any | null> {
+  const { id, method, params } = msg ?? {};
+
+  // Notifications have no id -> no JSON-RPC response body
+  if (id === undefined || id === null) {
+    if (typeof method === "string" && method.startsWith("notifications/")) {
+      return null;
+    }
+  }
+
+  if (method === "initialize") {
+    const requestedVersion = typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-03-26";
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: requestedVersion,
+        capabilities: { tools: {} },
+        serverInfo: { name: "insightpro", version: "1.0.0" },
+        instructions:
+          "Read-only access to the InsightPro AI research knowledge base. Always cite real entry_id and numeric paper_id returned by these tools.",
       },
-    },
-    async ({ query, kind, mode, limit }) =>
-      asText(await apiFetch(baseUrl, "/api/v1/search", { params: { q: query, kind, mode, limit } }))
-  );
+    };
+  }
 
-  server.registerTool(
-    "get_entry",
-    {
-      description: "Get full details (mechanism, conditions, member records, paper IDs) for a single entry_id.",
-      inputSchema: { entry_id: z.string() },
-    },
-    async ({ entry_id }) => asText(await apiFetch(baseUrl, `/api/v1/entries/${encodeURIComponent(entry_id)}`))
-  );
+  if (method === "ping") {
+    return { jsonrpc: "2.0", id, result: {} };
+  }
 
-  server.registerTool(
-    "get_papers",
-    {
-      description: "Fetch source paper metadata, abstracts, and structured paper cards by numeric InsightPro paper_ids.",
-      inputSchema: { paper_ids: z.array(z.number().int()).min(1).max(50) },
-    },
-    async ({ paper_ids }) => {
-      const unique = [...new Set(paper_ids)];
-      if (unique.length === 1) {
-        return asText(await apiFetch(baseUrl, `/api/v1/papers/${unique[0]}`));
-      }
-      return asText(await apiFetch(baseUrl, "/api/v1/papers/batch", { method: "POST", body: { ids: unique } }));
+  if (method === "tools/list") {
+    return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+  }
+
+  if (method === "tools/call") {
+    try {
+      const data = await callTool(baseUrl, params?.name, params?.arguments ?? {});
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+          isError: data?.ok === false,
+        },
+      };
+    } catch (err: any) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: `Tool error: ${err?.message ?? String(err)}` }],
+          isError: true,
+        },
+      };
     }
-  );
+  }
 
-  return server;
+  return {
+    jsonrpc: "2.0",
+    id: id ?? null,
+    error: { code: -32601, message: `Method not found: ${method}` },
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+  });
 }
 
 export default {
-  fetch(request: Request, env: Env, ctx: ExecutionContext) {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
     const baseUrl = (env.INSIGHTPRO_API_BASE || DEFAULT_BASE).replace(/\/+$/, "");
-    const handler = createMcpHandler(() => makeServer(baseUrl));
-    return handler(request, env, ctx);
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    if (url.pathname === "/" && request.method === "GET") {
+      return jsonResponse({ ok: true, service: "insightpro-mcp", mcp_endpoint: "/mcp" });
+    }
+
+    if (url.pathname !== "/mcp" && url.pathname !== "/") {
+      return new Response("Not Found", { status: 404, headers: CORS_HEADERS });
+    }
+
+    if (request.method === "GET") {
+      return new Response("Method Not Allowed", { status: 405, headers: CORS_HEADERS });
+    }
+
+    if (request.method === "DELETE") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    if (request.method !== "POST") {
+      return new Response("Method Not Allowed", { status: 405, headers: CORS_HEADERS });
+    }
+
+    let payload: any;
+    try {
+      payload = await request.json();
+    } catch {
+      return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+    }
+
+    if (Array.isArray(payload)) {
+      const responses = (await Promise.all(payload.map((m) => handleJsonRpc(m, baseUrl)))).filter(Boolean);
+      if (responses.length === 0) return new Response(null, { status: 202, headers: CORS_HEADERS });
+      return jsonResponse(responses);
+    }
+
+    const result = await handleJsonRpc(payload, baseUrl);
+    if (result === null) {
+      return new Response(null, { status: 202, headers: CORS_HEADERS });
+    }
+    return jsonResponse(result);
   },
 } satisfies ExportedHandler<Env>;
